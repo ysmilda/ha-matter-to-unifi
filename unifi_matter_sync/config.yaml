@@ -1,5 +1,5 @@
 name: Matter to UniFi
-version: "0.1.0"
+version: "0.2.0"
 slug: unifi_matter_sync
 description: Adds every Home Assistant Matter device to UniFi Network
 arch:

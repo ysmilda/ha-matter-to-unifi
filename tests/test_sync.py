@@ -28,6 +28,9 @@ class Fakes:
         self.post_answer = None
         self.stale = False
         self.silent = set()
+        self.renames, self.put_status, self.clients_status = [], 200, 200
+        self.keeps_names = True
+        self.areas = {}
 
     def names(self):
         return list(self.devices)
@@ -44,6 +47,7 @@ class Fakes:
             ok = lambda r: {"id": m["id"], "type": "result", "success": True, "result": r}
             if m["type"] == "config/device_registry/list":
                 r = [{"id": n, "name": "generic", "name_by_user": n,
+                      "area_id": self.areas.get(n),
                       "identifiers": [["matter", f"deviceid_AA-{i:016X}-MatterNodeDevice"],
                                       ["matter", f"serial_{i}"]]}
                      for i, n in enumerate(self.devices)]
@@ -52,6 +56,8 @@ class Fakes:
                 r.append({"id": "hue", "name": "h", "name_by_user": None,
                           "identifiers": [["hue", "x"]]})
                 await ws.send_json(ok(r))
+            elif m["type"] == "config/area_registry/list":
+                await ws.send_json(ok([{"area_id": "garage", "name": "Garage"}]))
             elif m["type"] == "matter/node_diagnostics":
                 n = m["device_id"]
                 if n in self.silent:
@@ -59,6 +65,7 @@ class Fakes:
                 fabric, available = self.devices[n]
                 vendors = [4939] + [5587] * fabric
                 await ws.send_json(ok({"node_id": self.names().index(n), "available": available,
+                                       "ip_adresses": [f"fd00:0:0:0::{self.names().index(n)}"],
                                        "active_fabrics": [{"vendor_id": v} for v in vendors]}))
             elif m["type"] == "matter/open_commissioning_window":
                 self.opened.append(m["device_id"])
@@ -79,6 +86,31 @@ class Fakes:
                     self.devices[node["_name"]][0] = not self.stale
         return web.json_response(self.nodes, status=self.get_status)
 
+    async def clients(self, request):
+        assert request.query["includeMatterThreadClients"] == "true"
+        records = [{"type": "WIRED", "id": "x"}]
+        for i, n in enumerate(self.devices):
+            records.append({"type": "MATTER_THREAD", "id": str(500 + i),
+                            "ipv6_address": ["fe80::99", f"fd00::{i}"]})
+        return web.json_response(records, status=self.clients_status)
+
+    async def put(self, request):
+        node_id = int(request.match_info["id"])
+        body = await request.json()
+        self.renames.append((node_id, body))
+        if self.put_status == 200 and self.keeps_names:
+            next(n for n in self.nodes if n["node_id"] == node_id)["name"] = body["name"]
+        return web.Response(status=self.put_status)
+
+    def has(self, name, unifi_name=None):
+        """UniFi already has this device."""
+        self.devices[name] = [True, True]
+        i = self.names().index(name)
+        self.nodes.append({"node_id": 2000 + i, "status": "COMMISSIONED", "_name": name,
+                           "client_id": 500 + i, "name": unifi_name,
+                           "display_name": f"Node {2000 + i}"})
+        return self.nodes[-1]
+
     async def post(self, request):
         assert request.headers["X-API-KEY"] == "key"
         self.posts.append(await request.json())
@@ -86,7 +118,8 @@ class Fakes:
             return web.json_response({}, status=self.post_status)
         # one at a time: nothing else may be in progress
         assert all(n["status"] in ("COMMISSIONED", "FAILED") for n in self.nodes)
-        node = {"node_id": 1000 + len(self.nodes), "status": "QUEUED", "_name": self.opened[-1]}
+        node = {"node_id": 1000 + len(self.nodes), "status": "QUEUED", "_name": self.opened[-1],
+                "client_id": 500 + self.names().index(self.opened[-1])}
         self.nodes.append(node)
         return web.json_response(self.post_answer or node)
 
@@ -101,7 +134,8 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "POLL", 0.01)
     fakes = Fakes()
 
-    def runner(rounds=1, attempts=None):
+    def runner(rounds=1, attempts=None, sent=None):
+        sent = {} if sent is None else sent
         attempts = {} if attempts is None else attempts
 
         async def go():
@@ -109,6 +143,8 @@ def run(tmp_path, monkeypatch):
             ha_app.router.add_get("/ws", fakes.ha)
             unifi_app.router.add_get(sync.NODES, fakes.get)
             unifi_app.router.add_post(sync.NODES, fakes.post)
+            unifi_app.router.add_put(sync.NODES + "/{id}", fakes.put)
+            unifi_app.router.add_get(sync.CLIENTS.partition("?")[0], fakes.clients)
             h, u = TestServer(ha_app), TestServer(unifi_app, scheme="https")
             await h.start_server()
             await u.start_server(ssl=tls)
@@ -117,7 +153,7 @@ def run(tmp_path, monkeypatch):
                 options = {"unifi_host": f"127.0.0.1:{u.port}", "unifi_token": "key"}
                 async with aiohttp.ClientSession() as s:
                     for _ in range(rounds):
-                        await sync.sync(s, options, attempts)
+                        await sync.sync(s, options, attempts, sent)
             finally:
                 await h.close()
                 await u.close()
@@ -211,3 +247,59 @@ def test_codes_and_token_are_never_logged(run, caplog):
     go()
     assert "34970112332" not in caplog.text and CODE not in caplog.text
     assert "UniFi reports COMMISSIONING_TIMED_OUT" in caplog.text
+
+
+def test_new_devices_are_named_on_the_next_round(run):
+    fakes, go = run
+    go(rounds=3)
+    assert fakes.renames == [(1000, {"name": "plug"}), (1001, {"name": "sensor"})]
+
+
+def test_name_changed_in_unifi_is_changed_back(run):
+    fakes, go = run
+    fakes.devices = {}
+    node, sent = fakes.has("synced", "synced"), {}
+    go(sent=sent)
+    assert fakes.renames == []
+    for _ in range(2):
+        node["name"] = "other"
+        go(rounds=2, sent=sent)
+    assert fakes.renames == [(2000, {"name": "synced"})] * 2
+
+
+def test_name_unifi_does_not_keep_is_sent_once(run):
+    fakes, go = run
+    fakes.devices, fakes.keeps_names = {}, False
+    fakes.has("synced")
+    go(rounds=3)
+    assert len(fakes.renames) == 1
+
+
+def test_unmatched_entry_is_not_renamed(run):
+    fakes, go = run
+    fakes.devices = {}
+    fakes.has("synced", "mine")["client_id"] = 999
+    fakes.has("busy", "mine")["status"] = "PROVISIONING"
+    fakes.nodes[-1]["client_id"] = None
+    go()
+    assert fakes.renames == []
+
+
+@pytest.mark.parametrize("broken", ["put_status", "clients_status"])
+def test_refused_names_do_not_stop_adding(run, broken):
+    fakes, go = run
+    fakes.has("synced")
+    setattr(fakes, broken, 403)
+    go()
+    assert fakes.opened == ["plug", "sensor"]
+
+
+def test_area_goes_in_front_once(run):
+    fakes, go = run
+    fakes.devices = {}
+    fakes.areas = {"Motion": "garage", "Garage door": "garage"}
+    for name in ("Motion", "Garage door", "No area"):
+        fakes.has(name)
+    go()
+    assert [body["name"] for _, body in fakes.renames] == [
+        "Garage Motion", "Garage door", "No area"]

@@ -1,7 +1,7 @@
 # Matter to UniFi
 
 Every 10 minutes, each Matter device in Home Assistant that UniFi Network does
-not have yet is shared with it, one at a time. Battery devices are included.
+not have yet is shared with it, one at a time. Battery devices are included. Names are copied too.
 
 ## Setup
 
@@ -17,7 +17,11 @@ not have yet is shared with it, one at a time. Battery devices are included.
 - A device that fails is retried after 1 hour, then 2, 4 and so on, up to once
   a day. Restart the app to retry everything now.
 - Offline devices are skipped until they are back.
-- Names are not copied, and only UniFi's `default` site is supported.
+- Names get their area in front, like "Office Lamp", unless they already start
+  with it.
+- Home Assistant decides the names: a name changed in UniFi is changed back. A
+  new device gets its name on the next round, about 10 minutes later.
+- Only UniFi's `default` site is supported.
 - If the app stops with HTTP 401 or 403, check the token and what its admin may
   do. With HTTP 404, this version of UniFi Network has no such Matter API.
 - It uses UniFi's private Matter API, which an update can change.
